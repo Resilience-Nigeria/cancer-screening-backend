@@ -66,6 +66,22 @@ class StaffPushService
         $out = [];
         $access = config('ncsr_push.expo_access_token');
         foreach (array_chunk(array_values($tokens), 100) as $chunk) {
+            foreach (self::sendChunk($chunk, $title, $body, $data, $access) as $r) $out[] = $r;
+        }
+        return $out;
+    }
+
+    /**
+     * One request to Expo. Expo refuses the WHOLE request when it holds tokens from more than one Expo
+     * project (PUSH_TOO_MANY_EXPERIENCE_IDS) — which happens now that phones on the old Google Drive APK
+     * (old Expo project) and phones on the Google Play app (new Expo project) are both registered, often
+     * for the same person. Expo's error says which tokens belong to which project: send each group on
+     * its own, so nobody misses notifications.
+     */
+    private static function sendChunk(array $chunk, string $title, ?string $body, array $data, ?string $access, int $depth = 0): array
+    {
+        $out = [];
+        {
             $messages = array_map(fn ($t) => [
                 'to'        => $t,
                 'title'     => $title,
@@ -79,10 +95,24 @@ class StaffPushService
                 $req = Http::timeout(20)->acceptJson()->withHeaders(['Accept-Encoding' => 'gzip, deflate']);
                 if ($access) $req = $req->withToken($access);
                 $res = $req->post(self::EXPO_URL, $messages);
+                $code = $res->json('errors.0.code');
+                if ($code === 'PUSH_TOO_MANY_EXPERIENCE_IDS' && $depth === 0) {
+                    $groups = array_values(array_filter(array_map(
+                        fn ($g) => array_values(array_intersect($chunk, (array) $g)),
+                        (array) ($res->json('errors.0.details') ?? [])
+                    )));
+                    $grouped = array_merge(...($groups ?: [[]]));
+                    // Anything Expo didn't list is sent one by one.
+                    foreach (array_diff($chunk, $grouped) as $t) $groups[] = [$t];
+                    foreach ($groups as $g) {
+                        foreach (self::sendChunk($g, $title, $body, $data, $access, 1) as $r) $out[] = $r;
+                    }
+                    return $out;
+                }
                 if (!$res->ok()) {
                     Log::warning('Staff push: Expo returned ' . $res->status(), ['body' => mb_substr($res->body(), 0, 500)]);
                     foreach ($chunk as $t) $out[] = ['token' => $t, 'status' => 'error', 'message' => 'Expo returned ' . $res->status(), 'error' => null];
-                    continue;
+                    return $out;
                 }
                 foreach (($res->json('data') ?? []) as $i => $ticket) {
                     $token = $chunk[$i] ?? null;
